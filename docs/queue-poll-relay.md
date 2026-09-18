@@ -67,6 +67,15 @@ location /_matrix/push/ {
 Only the homeserver needs `/_matrix/push/`; only the poll side needs
 `/_pincerbell/` — restrict each further if your setup allows.
 
+The poll side keeps its connections alive on its own: TCP keepalive
+probes after 30 s of silence, HTTP/2 PINGs every 20 s when the proxy
+negotiates h2 (`http2 on;` in nginx ≥ 1.25, `listen 443 ssl http2;`
+before), and it drops pooled connections idle for more than 20 s. A
+stateful firewall or NAT between the two sides therefore sees traffic at
+least every 30 s even while a long-poll waits; if its idle timeout is
+shorter still, lower the hold below it — `poll_timeout_secs` at the top
+level for all upstreams, or `timeout_secs` in one `[[poll]]` table.
+
 ## 3. Poll side (on the delivering network)
 
 Copy [`pincerbell-poll.toml.example`](../pincerbell-poll.toml.example) to
@@ -93,7 +102,10 @@ The `[apps]` tables are exactly the ones a direct deployment would have
 (all kinds and options in
 [`pincerbell.toml.example`](../pincerbell.toml.example)). More `[[poll]]`
 tables poll more queue sides; each upstream gets its own loop with
-reconnect backoff.
+reconnect backoff. Settings that concern every upstream go to the top
+level once — `poll_timeout_secs` (long-poll hold, default 30) and
+`poll_max_batch` (entries per poll, default 100) — and a `[[poll]]` table
+overrides them with its own `timeout_secs` / `max_batch` where needed.
 
 Networks that only reach out through forward proxies are covered too — a
 top-level `proxy` routes delivery to the push services, and each `[[poll]]`
@@ -108,6 +120,28 @@ url = "https://push-edge.example.org"
 auth_token_file = "/etc/pincerbell/keys/queue-token"
 proxy = "http://queue-proxy.internal:3128"
 ```
+
+Through a forward proxy the poll side opens a `CONNECT` tunnel and runs
+TLS end-to-end inside it, so the keepalive layers split: TCP keepalive
+probes only reach the proxy, while HTTP/2 PINGs travel through the tunnel
+to the queue side and count as traffic on every hop. For Squid this means:
+
+- The tunnel is subject to Squid's `read_timeout` (default 15 min of
+  silence — fine for a 60 s long-poll unless lowered) and to
+  `client_lifetime` (default 1 day of total connection age). The poll loop
+  reuses one tunnel indefinitely, so Squid closes it once a day; expect one
+  `poll failed, backing off` warning per day per upstream, followed by an
+  immediate reconnect. That is normal.
+- Whether the Squid → queue-side leg carries TCP keepalives is Squid's
+  business, not pincerbell's. Enable h2 on the queue side's reverse proxy
+  so the PINGs cover that leg too.
+- If Squid *bumps* TLS (`ssl_bump`, the case `tls_ca_file` exists for), it
+  speaks HTTP/1.1 towards the poll side and no h2 PINGs happen. Then only
+  TCP keepalive and the short pool idle timeout remain, and a middlebox
+  timeout below 60 s has to be met by lowering `poll_timeout_secs`.
+- The queue side's port must be in Squid's `SSL_ports` ACL, or the default
+  `http_access deny CONNECT !SSL_ports` rule refuses the tunnel (443 is
+  allowed out of the box).
 
 ## 4. Verify
 
@@ -132,6 +166,18 @@ probed over the same proxy/TLS path the poll loop uses) followed by a
 the preflight to see an `ok`, the queue side's reverse proxy must route
 `/health` too -- an unexpected-status warning there usually just means it
 does not, and only proves reachability.
+
+Every poll-side log line that belongs to an upstream -- its preflight,
+poll failures, and each delivery outcome of an entry fetched from it --
+carries that upstream as span context (the URL without its scheme), so
+with several `[[poll]]` tables the origin of a notification is visible:
+
+```
+INFO poll{upstream="push-edge.example.org"}: pincerbell::gateway: delivered app_id=org.example.androidapp pushkey=... event_id=$test:example.org
+WARN poll{upstream="push-edge-2.example.org"}: pincerbell::poller: poll failed, backing off error=...
+```
+
+`grep 'upstream="push-edge-2'` isolates one queue side.
 
 ## What to expect operationally
 

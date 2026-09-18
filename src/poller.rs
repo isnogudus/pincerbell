@@ -13,10 +13,27 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tracing::Instrument;
+
 use crate::api::Notification;
 use crate::config::PollUpstream;
 use crate::gateway::{AppState, Disposition, deliver_one};
 use crate::queue::{AckRequest, PollRequest, PollResponse, RejectedPushkey};
+
+/// TCP keepalive probes start after this much silence on the socket --
+/// well inside the shortest idle timeouts seen on stateful firewalls and
+/// NAT devices (commonly 60 s and up).
+const TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+/// HTTP/2 PING interval (only effective when the upstream negotiates h2),
+/// sent while a long-poll is in flight and while the connection idles.
+const H2_PING_INTERVAL: Duration = Duration::from_secs(20);
+/// An unanswered PING closes the connection after this long, so a dead
+/// path is noticed in ~30 s total instead of after the request timeout.
+const H2_PING_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pooled connections unused for longer are dropped: after a delivery
+/// batch that took longer than this, the ack opens a fresh connection
+/// instead of gambling on one a middlebox may have expired meanwhile.
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A `[[poll]]` upstream with its token loaded and its HTTP client built;
 /// fails fast at startup on an unreadable token file or a malformed proxy
@@ -32,11 +49,29 @@ pub struct Upstream {
 impl Upstream {
     pub fn load(
         cfg: &PollUpstream,
-        defaults: &crate::config::HttpOptions,
+        defaults: &crate::config::PollDefaults,
     ) -> Result<Upstream, String> {
         // No overall timeout: requests hold up to the long-poll duration;
         // poll_once bounds each request individually.
-        let client = crate::provider::http_client(&cfg.http_options(defaults), None)
+        //
+        // A long-poll is silent for up to 60 s while it waits, and the
+        // connection sits idle for however long delivery takes between a
+        // poll and its ack. Stateful firewalls and NAT tables drop such
+        // connections -- often silently, which would leave a request
+        // hanging until its timeout. Three layers of keepalive keep that
+        // from happening: TCP keepalive probes hold the NAT/firewall entry
+        // open; HTTP/2 PINGs (where the upstream speaks h2) detect a dead
+        // connection in seconds instead of after the request timeout; and
+        // a short pool idle timeout makes the ack open a fresh connection
+        // rather than reuse one that sat unused through a long delivery.
+        let client = crate::provider::client_builder(&cfg.http_options(&defaults.http))
+            .map_err(|e| format!("poll {}: {e}", cfg.url))?
+            .tcp_keepalive(TCP_KEEPALIVE)
+            .http2_keep_alive_interval(H2_PING_INTERVAL)
+            .http2_keep_alive_timeout(H2_PING_TIMEOUT)
+            .http2_keep_alive_while_idle(true)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .build()
             .map_err(|e| format!("poll {}: {e}", cfg.url))?;
         let raw = std::fs::read_to_string(&cfg.auth_token_file).map_err(|e| {
             format!(
@@ -54,8 +89,8 @@ impl Upstream {
         Ok(Upstream {
             url: cfg.url.trim_end_matches('/').to_owned(),
             token: token.to_owned(),
-            timeout_secs: cfg.timeout_secs,
-            max_batch: cfg.max_batch,
+            timeout_secs: cfg.timeout_secs(defaults),
+            max_batch: cfg.max_batch(defaults),
             client,
         })
     }
@@ -76,23 +111,47 @@ pub async fn health_check(up: &Upstream) -> Result<reqwest::StatusCode, String> 
     Ok(resp.status())
 }
 
+impl Upstream {
+    /// Short log label of this upstream: its URL without the scheme
+    /// ("push-edge.example.org", "10.0.0.5:8443/relay").
+    fn label(&self) -> &str {
+        self.url
+            .split_once("://")
+            .map_or(self.url.as_str(), |(_, rest)| rest)
+    }
+}
+
+/// The span every log line of an upstream's loop runs in. It tags not just
+/// the poller's own messages but everything logged further down while an
+/// entry of that upstream is delivered (`delivered`, `pushkey invalid`,
+/// transient failures, provider-internal warnings) with
+/// `poll{upstream=...}` -- with several upstreams that is the only way to
+/// tell which queue side a notification came from.
+fn upstream_span(up: &Upstream) -> tracing::Span {
+    tracing::info_span!("poll", upstream = up.label())
+}
+
 /// The per-upstream loop: poll, deliver, ack, forever. Connection errors
 /// back off exponentially (1s..60s) and reset on the next success.
 pub async fn run(state: Arc<AppState>, up: Upstream) {
+    let span = upstream_span(&up);
+    run_loop(state, up).instrument(span).await
+}
+
+async fn run_loop(state: Arc<AppState>, up: Upstream) {
     // Log whether the upstream is alive before the first poll; not fatal
     // either way, the loop below retries with backoff.
     match health_check(&up).await {
         Ok(status) if status.is_success() => {
-            tracing::info!(url = %up.url, "upstream health check: ok");
+            tracing::info!("upstream health check: ok");
         }
         Ok(status) => tracing::warn!(
-            url = %up.url,
             %status,
             "upstream reachable, but /health answered unexpectedly \
              (does its reverse proxy route /health?)"
         ),
         Err(e) => {
-            tracing::warn!(url = %up.url, error = %e, "upstream health check failed");
+            tracing::warn!(error = %e, "upstream health check failed");
         }
     }
     let mut backoff = Duration::from_secs(1);
@@ -101,7 +160,7 @@ pub async fn run(state: Arc<AppState>, up: Upstream) {
         match poll_once(&state, &up).await {
             Ok(_) => backoff = Duration::from_secs(1),
             Err(e) => {
-                tracing::warn!(url = %up.url, error = %e, "poll failed, backing off");
+                tracing::warn!(error = %e, "poll failed, backing off");
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(Duration::from_secs(60));
             }
@@ -131,6 +190,9 @@ pub async fn poll_once(state: &AppState, up: &Upstream) -> Result<usize, String>
     let resp: PollResponse = resp.json().await.map_err(|e| format!("poll body: {e}"))?;
 
     let fetched = resp.entries.len();
+    if fetched > 0 {
+        tracing::debug!(entries = fetched, "fetched from upstream");
+    }
     let mut ack = AckRequest::default();
     for entry in resp.entries {
         let n: Notification = match serde_json::from_value(entry.notification) {
@@ -274,6 +336,60 @@ mod tests {
         // Acked upstream: nothing left to fetch.
         let n = poll_once(&state, &upstream(&url)).await.unwrap();
         assert_eq!(n, 0);
+    }
+
+    /// Log capture for the span test below.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn label_strips_the_scheme() {
+        let mut up = upstream("https://push-edge.example.test");
+        assert_eq!(up.label(), "push-edge.example.test");
+        up.url = "http://10.0.0.5:8443/relay".to_owned();
+        assert_eq!(up.label(), "10.0.0.5:8443/relay");
+    }
+
+    #[tokio::test]
+    async fn delivery_log_lines_name_the_upstream() {
+        let url = spawn_queue_side().await;
+        notify(&url, "org.example.app", "pk-1").await;
+        let state = poll_side_state("[apps.\"org.example.app\"]\nkind = \"log\"");
+        let up = upstream(&url);
+
+        // #[tokio::test] is single-threaded, so the thread-default
+        // subscriber sees everything poll_once logs.
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        let n = poll_once(&state, &up)
+            .instrument(upstream_span(&up))
+            .await
+            .unwrap();
+        drop(guard);
+        assert_eq!(n, 1);
+
+        let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+        let line = log
+            .lines()
+            .find(|l| l.contains("delivered"))
+            .unwrap_or_else(|| panic!("no delivered line in: {log}"));
+        let expected = format!("poll{{upstream=\"{}\"}}", up.label());
+        assert!(line.contains(&expected), "missing {expected} in: {line}");
     }
 
     #[tokio::test]

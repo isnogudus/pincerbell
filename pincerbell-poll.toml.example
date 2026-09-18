@@ -22,6 +22,17 @@
 #tls_ca_file = "/etc/pincerbell/keys/internal-ca.pem"
 #tls_accept_invalid_certs = false
 
+# Long-poll hold per request for all [[poll]] upstreams (each can override
+# it with its own `timeout_secs`); the queue side caps at 60. The
+# connection is kept alive meanwhile (TCP keepalive after 30 s, HTTP/2 PING
+# every 20 s); only a firewall or proxy that cuts connections silent for
+# less than that needs a lower value.
+#poll_timeout_secs = 30
+
+# Entries fetched per poll, for all [[poll]] upstreams (each can override
+# it with its own `max_batch`).
+#poll_max_batch = 100
+
 # The app list lives on THIS side. reject_unknown_apps works here too:
 # rejections travel back with the acknowledgements, and the queue side
 # answers "rejected" on the homeserver's next notify. Enable only once the
@@ -33,9 +44,11 @@
 [[poll]]
 url = "https://push-edge.example.org"   # queue side, behind its TLS proxy
 auth_token_file = "/etc/pincerbell/keys/queue-token"
-# Long-poll hold per request; the server caps at 60.
+# Long-poll hold for THIS upstream, overriding the top-level
+# poll_timeout_secs.
 #timeout_secs = 30
-# Entries fetched per poll.
+# Entries per poll for THIS upstream, overriding the top-level
+# poll_max_batch.
 #max_batch = 100
 # Proxy for THIS upstream, overriding the top-level `proxy` ("" = direct).
 #proxy = "http://queue-proxy.internal:3128"

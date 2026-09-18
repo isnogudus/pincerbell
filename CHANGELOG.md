@@ -22,6 +22,23 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   probed once over the same client the poll loop uses (proxy, TLS options)
   and the result logged -- an immediate verdict on whether the queue sides
   are reachable, before the first long-poll.
+- Poll-side connection keepalive: TCP keepalive probes (30 s), HTTP/2
+  PINGs (20 s, also while idle) and a 20 s pool idle timeout on the client
+  that long-polls the queue sides. Stateful firewalls and NAT tables no
+  longer expire the silent long-poll connection, a silently dropped one is
+  noticed within seconds instead of after the request timeout, and the
+  ack after a long delivery batch no longer reuses a connection that sat
+  idle meanwhile.
+- Top-level `poll_timeout_secs` and `poll_max_batch`: the long-poll hold
+  and batch size all `[[poll]]` upstreams use unless they set their own
+  `timeout_secs` / `max_batch` (which now inherit when unset, instead of
+  carrying their own defaults) -- one place for settings that concern
+  every upstream.
+- Poll-side log lines name their upstream: each upstream's loop runs in a
+  `poll{upstream="<url without scheme>"}` tracing span, so the preflight,
+  poll failures and every delivery outcome (`delivered`, `pushkey invalid`,
+  transient failures) show which queue side the notification came from.
+  The poller's own messages drop their former `url=` field in exchange.
 
 ## [0.2.0] - 2026-08-25
 

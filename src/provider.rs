@@ -17,10 +17,17 @@ pub fn http_client(
     opts: &crate::config::HttpOptions,
     timeout: Option<Duration>,
 ) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = client_builder(opts)?;
     if let Some(t) = timeout {
         builder = builder.timeout(t);
     }
+    builder.build().map_err(|e| e.to_string())
+}
+
+/// The proxy/TLS-configured builder behind [`http_client`], for callers
+/// that add their own connection settings (the poll loop's keepalives).
+pub fn client_builder(opts: &crate::config::HttpOptions) -> Result<reqwest::ClientBuilder, String> {
+    let mut builder = reqwest::Client::builder();
     if let Some(url) = opts.proxy.as_deref().filter(|p| !p.is_empty()) {
         let proxy = reqwest::Proxy::all(url).map_err(|e| format!("proxy {url}: {e}"))?;
         builder = builder.proxy(proxy);
@@ -51,7 +58,7 @@ pub fn http_client(
         );
         builder = builder.danger_accept_invalid_certs(true);
     }
-    builder.build().map_err(|e| e.to_string())
+    Ok(builder)
 }
 
 /// One constructed delivery backend per configured app.

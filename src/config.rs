@@ -53,6 +53,18 @@ pub struct Config {
     #[serde(default)]
     pub tls_accept_invalid_certs: bool,
 
+    /// Long-poll hold time (seconds) the `[[poll]]` upstreams request per
+    /// poll unless they set their own `timeout_secs`; the queue side caps
+    /// at 60. Lower it when a firewall or proxy between the two sides cuts
+    /// connections that are silent for less than that.
+    #[serde(default = "default_poll_timeout_secs")]
+    pub poll_timeout_secs: u64,
+
+    /// Maximum entries the `[[poll]]` upstreams fetch per poll unless they
+    /// set their own `max_batch`; the queue side clamps to 1..=1000.
+    #[serde(default = "default_poll_max_batch")]
+    pub poll_max_batch: usize,
+
     /// Apps this gateway delivers for, keyed by app_id.
     #[serde(default)]
     pub apps: HashMap<String, AppConfig>,
@@ -131,13 +143,15 @@ pub struct PollUpstream {
     /// File holding the shared bearer token (whitespace-trimmed).
     pub auth_token_file: std::path::PathBuf,
 
-    /// Long-poll hold time requested per request; the server caps at 60.
-    #[serde(default = "default_poll_timeout_secs")]
-    pub timeout_secs: u64,
+    /// Long-poll hold time requested per request, overriding the top-level
+    /// `poll_timeout_secs`; the server caps at 60. Unset inherits.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 
-    /// Maximum entries fetched per poll.
-    #[serde(default = "default_poll_max_batch")]
-    pub max_batch: usize,
+    /// Maximum entries fetched per poll, overriding the top-level
+    /// `poll_max_batch`. Unset inherits.
+    #[serde(default)]
+    pub max_batch: Option<usize>,
 
     /// Forward proxy for reaching THIS upstream, overriding the top-level
     /// `proxy` -- for networks where the queue side sits behind a different
@@ -167,7 +181,25 @@ pub struct HttpOptions {
     pub tls_accept_invalid_certs: bool,
 }
 
+/// What the `[[poll]]` upstreams inherit from the top level: the
+/// outbound-HTTP settings and the `poll_*` keys.
+#[derive(Debug, Clone)]
+pub struct PollDefaults {
+    pub http: HttpOptions,
+    pub timeout_secs: u64,
+    pub max_batch: usize,
+}
+
 impl Config {
+    /// The top-level values every `[[poll]]` upstream falls back to.
+    pub fn poll_defaults(&self) -> PollDefaults {
+        PollDefaults {
+            http: self.http_options(),
+            timeout_secs: self.poll_timeout_secs,
+            max_batch: self.poll_max_batch,
+        }
+    }
+
     /// The top-level outbound-HTTP settings (delivery backends, and the
     /// default the `[[poll]]` upstreams inherit).
     pub fn http_options(&self) -> HttpOptions {
@@ -180,6 +212,18 @@ impl Config {
 }
 
 impl PollUpstream {
+    /// This upstream's long-poll hold: its own `timeout_secs`, else the
+    /// top-level `poll_timeout_secs`.
+    pub fn timeout_secs(&self, defaults: &PollDefaults) -> u64 {
+        self.timeout_secs.unwrap_or(defaults.timeout_secs)
+    }
+
+    /// This upstream's batch size: its own `max_batch`, else the top-level
+    /// `poll_max_batch`.
+    pub fn max_batch(&self, defaults: &PollDefaults) -> usize {
+        self.max_batch.unwrap_or(defaults.max_batch)
+    }
+
     /// This upstream's outbound-HTTP settings: the defaults with any
     /// per-upstream overrides applied.
     pub fn http_options(&self, defaults: &HttpOptions) -> HttpOptions {
@@ -536,9 +580,41 @@ mod tests {
         assert!(c.queue.is_none());
         assert_eq!(c.poll.len(), 2);
         assert_eq!(c.poll[0].url, "https://edge1.example.test");
-        assert_eq!(c.poll[0].timeout_secs, 30);
-        assert_eq!(c.poll[0].max_batch, 100);
-        assert_eq!(c.poll[1].timeout_secs, 45);
-        assert_eq!(c.poll[1].max_batch, 10);
+        let d = c.poll_defaults();
+        assert_eq!(c.poll[0].timeout_secs(&d), 30);
+        assert_eq!(c.poll[0].max_batch(&d), 100);
+        assert_eq!(c.poll[1].timeout_secs(&d), 45);
+        assert_eq!(c.poll[1].max_batch(&d), 10);
+    }
+
+    #[test]
+    fn poll_defaults_inherit_from_top_level_and_override() {
+        let c: Config = toml::from_str(
+            r#"
+            poll_timeout_secs = 20
+            poll_max_batch = 50
+
+            [[poll]]
+            url = "https://edge1.example.test"
+            auth_token_file = "/etc/pincerbell/keys/edge1-token"
+
+            [[poll]]
+            url = "https://edge2.example.test"
+            auth_token_file = "/etc/pincerbell/keys/edge2-token"
+            timeout_secs = 45
+            max_batch = 10
+            "#,
+        )
+        .unwrap();
+        let d = c.poll_defaults();
+        assert_eq!(c.poll[0].timeout_secs(&d), 20);
+        assert_eq!(c.poll[0].max_batch(&d), 50);
+        assert_eq!(c.poll[1].timeout_secs(&d), 45);
+        assert_eq!(c.poll[1].max_batch(&d), 10);
+
+        // Without any of the keys the built-in defaults apply.
+        let c: Config = toml::from_str("").unwrap();
+        assert_eq!(c.poll_timeout_secs, 30);
+        assert_eq!(c.poll_max_batch, 100);
     }
 }
