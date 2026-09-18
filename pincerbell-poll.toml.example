@@ -42,6 +42,11 @@
 # One [[poll]] table per upstream queue side; each gets its own long-poll
 # loop with reconnect backoff.
 [[poll]]
+# Short label for this upstream in the log -- poll{upstream="edge-1"} --
+# instead of the URL without its scheme. Cosmetic only. A name used by
+# more than one [[poll]] table is ignored with a startup warning (those
+# upstreams are then labelled by URL); it never prevents the start.
+#name = "edge-1"
 url = "https://push-edge.example.org"   # queue side, behind its TLS proxy
 auth_token_file = "/etc/pincerbell/keys/queue-token"
 # Long-poll hold for THIS upstream, overriding the top-level

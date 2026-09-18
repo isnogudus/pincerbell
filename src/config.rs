@@ -137,6 +137,14 @@ fn default_queue_rejected_ttl_secs() -> u64 {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PollUpstream {
+    /// Short label for this upstream in the log (`poll{upstream="..."}`),
+    /// instead of the URL without its scheme. Purely cosmetic: it never
+    /// leaves this process. A name used by more than one `[[poll]]` table
+    /// is ignored with a warning -- it would make the upstreams
+    /// indistinguishable, which is the one thing it exists to prevent.
+    #[serde(default)]
+    pub name: Option<String>,
+
     /// Base URL of the queue-side instance, e.g. "https://push-edge.example.com".
     pub url: String,
 
@@ -191,6 +199,19 @@ pub struct PollDefaults {
 }
 
 impl Config {
+    /// `[[poll]]` names carried by more than one table, sorted. Not a
+    /// config error: the caller warns and labels those upstreams by URL.
+    pub fn duplicate_poll_names(&self) -> Vec<&str> {
+        let mut seen = std::collections::HashSet::new();
+        let mut dups = std::collections::BTreeSet::new();
+        for name in self.poll.iter().filter_map(PollUpstream::name) {
+            if !seen.insert(name) {
+                dups.insert(name);
+            }
+        }
+        dups.into_iter().collect()
+    }
+
     /// The top-level values every `[[poll]]` upstream falls back to.
     pub fn poll_defaults(&self) -> PollDefaults {
         PollDefaults {
@@ -212,6 +233,14 @@ impl Config {
 }
 
 impl PollUpstream {
+    /// The configured log label, trimmed; blank counts as unset.
+    pub fn name(&self) -> Option<&str> {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty())
+    }
+
     /// This upstream's long-poll hold: its own `timeout_secs`, else the
     /// top-level `poll_timeout_secs`.
     pub fn timeout_secs(&self, defaults: &PollDefaults) -> u64 {
@@ -585,6 +614,44 @@ mod tests {
         assert_eq!(c.poll[0].max_batch(&d), 100);
         assert_eq!(c.poll[1].timeout_secs(&d), 45);
         assert_eq!(c.poll[1].max_batch(&d), 10);
+    }
+
+    #[test]
+    fn duplicate_poll_names_are_found_not_fatal() {
+        let c: Config = toml::from_str(
+            r#"
+            [[poll]]
+            name = "kunde-a"
+            url = "https://edge1.example.test"
+            auth_token_file = "/etc/pincerbell/keys/t1"
+
+            [[poll]]
+            name = " kunde-a "
+            url = "https://edge2.example.test"
+            auth_token_file = "/etc/pincerbell/keys/t2"
+
+            [[poll]]
+            name = "kunde-b"
+            url = "https://edge3.example.test"
+            auth_token_file = "/etc/pincerbell/keys/t3"
+
+            [[poll]]
+            name = ""
+            url = "https://edge4.example.test"
+            auth_token_file = "/etc/pincerbell/keys/t4"
+
+            [[poll]]
+            url = "https://edge5.example.test"
+            auth_token_file = "/etc/pincerbell/keys/t5"
+            "#,
+        )
+        .unwrap();
+        // Whitespace is trimmed before comparing; blank and unset never
+        // count as a name, so they cannot collide with each other.
+        assert_eq!(c.duplicate_poll_names(), vec!["kunde-a"]);
+        assert_eq!(c.poll[2].name(), Some("kunde-b"));
+        assert_eq!(c.poll[3].name(), None);
+        assert_eq!(c.poll[4].name(), None);
     }
 
     #[test]

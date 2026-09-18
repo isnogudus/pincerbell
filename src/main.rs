@@ -79,10 +79,31 @@ async fn main() -> ExitCode {
     );
 
     let poll_defaults = config.poll_defaults();
+    // A [[poll]] name shared by several tables would make them
+    // indistinguishable in the log. Not worth refusing to start over:
+    // say so, drop the name, and label those upstreams by URL instead.
+    let duplicate_names = config.duplicate_poll_names();
+    for name in &duplicate_names {
+        let urls: Vec<&str> = config
+            .poll
+            .iter()
+            .filter(|p| p.name() == Some(name))
+            .map(|p| p.url.as_str())
+            .collect();
+        tracing::warn!(
+            name,
+            ?urls,
+            "[[poll]] name is used more than once, ignoring it -- \
+             these upstreams are labelled by their URL in the log"
+        );
+    }
     let upstreams: Vec<poller::Upstream> = match config
         .poll
         .iter()
-        .map(|p| poller::Upstream::load(p, &poll_defaults))
+        .map(|p| {
+            let name = p.name().filter(|n| !duplicate_names.contains(n));
+            poller::Upstream::load(p, &poll_defaults, name)
+        })
         .collect()
     {
         Ok(u) => u,

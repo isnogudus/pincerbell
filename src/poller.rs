@@ -39,6 +39,8 @@ const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 /// fails fast at startup on an unreadable token file or a malformed proxy
 /// URL, like the other credential files.
 pub struct Upstream {
+    /// Log label: the configured `name`, else the URL without its scheme.
+    label: String,
     url: String,
     token: String,
     timeout_secs: u64,
@@ -47,9 +49,12 @@ pub struct Upstream {
 }
 
 impl Upstream {
+    /// `name` is the log label to use instead of the URL -- the caller
+    /// passes `cfg.name()` unless it had to discard it as a duplicate.
     pub fn load(
         cfg: &PollUpstream,
         defaults: &crate::config::PollDefaults,
+        name: Option<&str>,
     ) -> Result<Upstream, String> {
         // No overall timeout: requests hold up to the long-poll duration;
         // poll_once bounds each request individually.
@@ -86,8 +91,10 @@ impl Upstream {
                 cfg.auth_token_file.display()
             ));
         }
+        let url = cfg.url.trim_end_matches('/').to_owned();
         Ok(Upstream {
-            url: cfg.url.trim_end_matches('/').to_owned(),
+            label: name.unwrap_or_else(|| url_label(&url)).to_owned(),
+            url,
             token: token.to_owned(),
             timeout_secs: cfg.timeout_secs(defaults),
             max_batch: cfg.max_batch(defaults),
@@ -111,13 +118,16 @@ pub async fn health_check(up: &Upstream) -> Result<reqwest::StatusCode, String> 
     Ok(resp.status())
 }
 
+/// The default log label of an upstream: its URL without the scheme
+/// ("push-edge.example.org", "10.0.0.5:8443/relay").
+fn url_label(url: &str) -> &str {
+    url.split_once("://").map_or(url, |(_, rest)| rest)
+}
+
 impl Upstream {
-    /// Short log label of this upstream: its URL without the scheme
-    /// ("push-edge.example.org", "10.0.0.5:8443/relay").
-    fn label(&self) -> &str {
-        self.url
-            .split_once("://")
-            .map_or(self.url.as_str(), |(_, rest)| rest)
+    /// Short log label of this upstream.
+    pub fn label(&self) -> &str {
+        &self.label
     }
 }
 
@@ -280,6 +290,7 @@ mod tests {
 
     fn upstream(url: &str) -> Upstream {
         Upstream {
+            label: url_label(url).to_owned(),
             url: url.to_owned(),
             token: "relay-token".to_owned(),
             timeout_secs: 0, // empty polls return immediately in tests
@@ -354,42 +365,77 @@ mod tests {
 
     #[test]
     fn label_strips_the_scheme() {
-        let mut up = upstream("https://push-edge.example.test");
-        assert_eq!(up.label(), "push-edge.example.test");
-        up.url = "http://10.0.0.5:8443/relay".to_owned();
-        assert_eq!(up.label(), "10.0.0.5:8443/relay");
+        assert_eq!(
+            upstream("https://push-edge.example.test").label(),
+            "push-edge.example.test"
+        );
+        assert_eq!(
+            url_label("http://10.0.0.5:8443/relay"),
+            "10.0.0.5:8443/relay"
+        );
     }
 
-    #[tokio::test]
-    async fn delivery_log_lines_name_the_upstream() {
-        let url = spawn_queue_side().await;
-        notify(&url, "org.example.app", "pk-1").await;
-        let state = poll_side_state("[apps.\"org.example.app\"]\nkind = \"log\"");
-        let up = upstream(&url);
+    #[test]
+    fn label_prefers_the_name_unless_discarded() {
+        let token_path = std::env::temp_dir().join(format!(
+            "pincerbell-test-label-token-{}",
+            std::process::id()
+        ));
+        std::fs::write(&token_path, "t\n").unwrap();
+        let config: Config = ::toml::from_str(&format!(
+            r#"
+            [[poll]]
+            name = "kunde-a"
+            url = "https://edge1.example.test/"
+            auth_token_file = {:?}
+            "#,
+            token_path.display().to_string(),
+        ))
+        .unwrap();
+        let defaults = config.poll_defaults();
+        let cfg = &config.poll[0];
 
-        // #[tokio::test] is single-threaded, so the thread-default
-        // subscriber sees everything poll_once logs.
+        let named = Upstream::load(cfg, &defaults, cfg.name()).unwrap();
+        assert_eq!(named.label(), "kunde-a");
+        // What main does for a duplicate name: load without it.
+        let unnamed = Upstream::load(cfg, &defaults, None).unwrap();
+        assert_eq!(unnamed.label(), "edge1.example.test");
+        std::fs::remove_file(token_path).ok();
+    }
+
+    /// Everything logged inside an upstream's span carries its label.
+    ///
+    /// Deliberately uses an event of its own instead of waiting for the
+    /// gateway's `delivered` line: tracing caches per callsite whether
+    /// anyone listens, process-wide, and tests running in parallel
+    /// without a subscriber can cache "nobody" for a shared callsite just
+    /// before this test's subscriber exists. The span's and the probe's
+    /// callsites are only ever reached from this test, so no such race.
+    #[test]
+    fn events_inside_the_upstream_span_name_it() {
+        let mut up = upstream("https://push-edge.example.test");
+        up.label = "kunde-a".to_owned();
+
         let captured = Captured::default();
         let writer = captured.clone();
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
             .with_writer(move || writer.clone())
             .finish();
-        let guard = tracing::subscriber::set_default(subscriber);
-        let n = poll_once(&state, &up)
-            .instrument(upstream_span(&up))
-            .await
-            .unwrap();
-        drop(guard);
-        assert_eq!(n, 1);
+        tracing::subscriber::with_default(subscriber, || {
+            let _entered = upstream_span(&up).entered();
+            tracing::info!("probe");
+        });
 
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
         let line = log
             .lines()
-            .find(|l| l.contains("delivered"))
-            .unwrap_or_else(|| panic!("no delivered line in: {log}"));
-        let expected = format!("poll{{upstream=\"{}\"}}", up.label());
-        assert!(line.contains(&expected), "missing {expected} in: {line}");
+            .find(|l| l.contains("probe"))
+            .unwrap_or_else(|| panic!("no probe line in: {log}"));
+        assert!(
+            line.contains("poll{upstream=\"kunde-a\"}"),
+            "span context missing in: {line}"
+        );
     }
 
     #[tokio::test]

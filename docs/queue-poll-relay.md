@@ -169,15 +169,21 @@ does not, and only proves reachability.
 
 Every poll-side log line that belongs to an upstream -- its preflight,
 poll failures, and each delivery outcome of an entry fetched from it --
-carries that upstream as span context (the URL without its scheme), so
-with several `[[poll]]` tables the origin of a notification is visible:
+carries that upstream as span context -- the `[[poll]]` table's optional
+`name`, else the URL without its scheme -- so with several `[[poll]]`
+tables the origin of a notification is visible:
 
 ```
 INFO poll{upstream="push-edge.example.org"}: pincerbell::gateway: delivered app_id=org.example.androidapp pushkey=... event_id=$test:example.org
 WARN poll{upstream="push-edge-2.example.org"}: pincerbell::poller: poll failed, backing off error=...
 ```
 
-`grep 'upstream="push-edge-2'` isolates one queue side.
+`grep 'upstream="push-edge-2'` isolates one queue side. A `name` is
+worth setting when the URLs are IP addresses or long look-alikes; the
+`polling upstream queue` startup line shows which URL a name stands for.
+A name given to more than one table is not an error: the startup log
+warns which name and which URLs are affected, the name is ignored, and
+those upstreams fall back to their URL label.
 
 ## What to expect operationally
 

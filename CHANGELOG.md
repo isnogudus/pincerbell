@@ -39,6 +39,9 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
   poll failures and every delivery outcome (`delivered`, `pushkey invalid`,
   transient failures) show which queue side the notification came from.
   The poller's own messages drop their former `url=` field in exchange.
+- Optional `name` per `[[poll]]` table replaces the URL as that log label.
+  A name used by more than one table is ignored with a startup warning
+  naming it and the affected URLs -- it never prevents the start.
 
 ## [0.2.0] - 2026-08-25
 
