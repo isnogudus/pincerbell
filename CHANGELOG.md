@@ -6,6 +6,24 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+### Changed
+- The poll side delivers the push services of a batch concurrently, each
+  service (app) strictly in queue order, instead of the whole batch one
+  entry after another. A slow push service no longer delays the
+  notifications of the others, and the order within a service keeps a
+  device's unread count from being overtaken by an older one.
+- A push service that fails transiently three times in a row is paused for
+  60 seconds and then probed with a single entry, instead of being retried
+  entry by entry -- with a hanging service that meant one request timeout
+  per entry while every other service waited for the batch to finish. Its
+  entries stay unacknowledged and redeliver through the queue side's lease.
+
+### Fixed
+- After a transient failure for a device, the poll side holds back that
+  device's later entries of the same batch. Delivered right away, they were
+  overtaken by the failed entry's redelivery, which could leave an outdated
+  unread count on the device.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

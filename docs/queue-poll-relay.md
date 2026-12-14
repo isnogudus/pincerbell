@@ -189,6 +189,18 @@ those upstreams fall back to their URL label.
 
 - **Delivery is at-least-once.** Unacknowledged entries redeliver after
   `lease_secs`; the poll side's duplicate suppression absorbs the repeats.
+- **Push services are delivered side by side, each in order.** The poll
+  side splits every batch by app: the apps are worked through concurrently,
+  the notifications of one app strictly in queue order, so a device's
+  unread count can never be overtaken by an older one. A slow push service
+  only slows down its own app.
+- **A failing push service is paused.** After three transient failures in a
+  row the poll side leaves that app alone for 60 seconds, then tries a
+  single notification: success resumes delivery, another failure pauses it
+  again. Meanwhile the app's notifications stay in the queue (they redeliver
+  after `lease_secs` until `entry_ttl_secs` drops them) and the other apps
+  are delivered without delay. The log says `pausing its deliveries` and
+  `resuming its deliveries` once each, not once per notification.
 - **A poll-side outage is invisible to the homeserver.** The queue buffers
   (by default up to 262 144 metadata-only entries, entries older than
   `entry_ttl_secs` are dropped) and drains within seconds of the poll side
