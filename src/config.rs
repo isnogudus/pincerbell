@@ -378,6 +378,26 @@ impl Config {
         };
         toml::from_str(&raw).map_err(|e| format!("{}: {e}", path.display()))
     }
+
+    /// Rejects settings that would put the gateway into a degenerate state: a
+    /// zero-capacity queue drops every notification, a zero entry TTL expires
+    /// them the moment they arrive, and a zero lease hands them straight back
+    /// for another delivery attempt. All three would look like a running
+    /// gateway that silently delivers nothing, so fail at startup instead.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(q) = &self.queue {
+            if q.max_entries == 0 {
+                return Err("queue.max_entries must be at least 1".to_owned());
+            }
+            if q.entry_ttl_secs == 0 {
+                return Err("queue.entry_ttl_secs must be at least 1".to_owned());
+            }
+            if q.lease_secs == 0 {
+                return Err("queue.lease_secs must be at least 1".to_owned());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -683,5 +703,28 @@ mod tests {
         let c: Config = toml::from_str("").unwrap();
         assert_eq!(c.poll_timeout_secs, 30);
         assert_eq!(c.poll_max_batch, 100);
+    }
+
+    #[test]
+    fn validate_rejects_degenerate_queue_settings() {
+        // A zero here makes the queue drop/redeliver everything: it must not
+        // start up looking healthy while delivering nothing.
+        for (bad, why) in [
+            ("max_entries = 0", "max_entries"),
+            ("entry_ttl_secs = 0", "entry_ttl_secs"),
+            ("lease_secs = 0", "lease_secs"),
+        ] {
+            let c: Config =
+                toml::from_str(&format!("[queue]\nauth_token_file = \"/x\"\n{bad}\n")).unwrap();
+            let err = c.validate().unwrap_err();
+            assert!(err.contains(why), "{bad} should be refused, got: {err}");
+        }
+    }
+
+    #[test]
+    fn validate_accepts_defaults_and_valid_queue() {
+        assert!(toml::from_str::<Config>("").unwrap().validate().is_ok());
+        let c: Config = toml::from_str("[queue]\nauth_token_file = \"/x\"\n").unwrap();
+        assert!(c.validate().is_ok(), "defaults are valid");
     }
 }

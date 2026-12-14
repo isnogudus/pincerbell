@@ -85,7 +85,9 @@ impl FcmApp {
         let client = crate::provider::http_client(http, Some(Duration::from_secs(15)))?;
         Ok(FcmApp {
             client,
-            api_root: api_root.unwrap_or_else(|| "https://fcm.googleapis.com".to_owned()),
+            api_root: api_root
+                .map(|r| r.trim_end_matches('/').to_owned())
+                .unwrap_or_else(|| "https://fcm.googleapis.com".to_owned()),
             project_id: project_id.unwrap_or_else(|| account.project_id.clone()),
             account,
             signing_key,

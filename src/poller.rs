@@ -186,7 +186,10 @@ pub async fn poll_once(state: &AppState, up: &Upstream) -> Result<usize, String>
         .post(format!("{}/_pincerbell/v1/poll", up.url))
         .bearer_auth(&up.token)
         // Room on top of the server-side hold, not a second poll interval.
-        .timeout(Duration::from_secs(up.timeout_secs + 30))
+        // saturating_add: a pathological `poll_timeout_secs` near u64::MAX
+        // must not wrap the request timeout back down to a small value (which
+        // would make every poll fail against the server's 60 s cap).
+        .timeout(Duration::from_secs(up.timeout_secs.saturating_add(30)))
         .json(&PollRequest {
             timeout_secs: Some(up.timeout_secs),
             max: Some(up.max_batch),
@@ -203,6 +206,11 @@ pub async fn poll_once(state: &AppState, up: &Upstream) -> Result<usize, String>
     if fetched > 0 {
         tracing::debug!(entries = fetched, "fetched from upstream");
     }
+
+    // Entries are delivered strictly in queue order, one after another: a
+    // device's notifications must reach its push service in the order the
+    // homeserver sent them, or a stale unread count could overtake the
+    // current one and stick on the badge.
     let mut ack = AckRequest::default();
     for entry in resp.entries {
         let n: Notification = match serde_json::from_value(entry.notification) {
@@ -345,6 +353,25 @@ mod tests {
         assert_eq!(n, 1, "the queued entry is fetched and log-delivered");
 
         // Acked upstream: nothing left to fetch.
+        let n = poll_once(&state, &upstream(&url)).await.unwrap();
+        assert_eq!(n, 0);
+    }
+
+    /// Every entry of one poll batch is delivered and acked together:
+    /// three devices queued, three delivered, nothing left.
+    #[tokio::test]
+    async fn multiple_entries_are_delivered_and_acked() {
+        let url = spawn_queue_side().await;
+        for pk in ["pk-1", "pk-2", "pk-3"] {
+            let (status, _) = notify(&url, "org.example.app", pk).await;
+            assert_eq!(status, 200);
+        }
+
+        let state = poll_side_state("[apps.\"org.example.app\"]\nkind = \"log\"");
+        let n = poll_once(&state, &upstream(&url)).await.unwrap();
+        assert_eq!(n, 3, "all three queued entries are fetched");
+
+        // All acked: nothing left to fetch.
         let n = poll_once(&state, &upstream(&url)).await.unwrap();
         assert_eq!(n, 0);
     }

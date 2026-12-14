@@ -81,7 +81,15 @@ impl WebPushApp {
             .or_else(|_| p256::SecretKey::from_sec1_pem(&pem))
             .map_err(|e| format!("{}: {e}", settings.vapid_private_key.display()))?;
         let public_key_b64 = B64.encode(secret.public_key().to_encoded_point(false).as_bytes());
-        let client = crate::provider::http_client(&settings.http, Some(Duration::from_secs(15)))?;
+        // Push-service endpoints are client-controlled, so never follow
+        // redirects: a 3xx could re-target the request outside the
+        // allowed_endpoints allowlist (SSRF). A redirect response is then
+        // handled like any other non-success status.
+        let client = crate::provider::client_builder(&settings.http)?
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| e.to_string())?;
         Ok(WebPushApp {
             client,
             signing_key: p256::ecdsa::SigningKey::from(&secret),
@@ -270,19 +278,26 @@ fn endpoint_allowed(url: &reqwest::Url, allowlist: &[String]) -> Result<(), Stri
         "http" if loopback => {}
         s => return Err(format!("scheme {s} not allowed")),
     }
+    // Hosts compare case-insensitively: the URL parser lowercases `host`,
+    // while the entries are whatever the operator typed into the config.
+    let host = host.as_bytes();
     let allowed = allowlist.iter().any(|entry| {
         if let Some(suffix) = entry.strip_prefix("*.") {
+            let suffix = suffix.as_bytes();
             host.len() > suffix.len() + 1
-                && host.ends_with(suffix)
-                && host.as_bytes()[host.len() - suffix.len() - 1] == b'.'
+                && host[host.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+                && host[host.len() - suffix.len() - 1] == b'.'
         } else {
-            host == entry
+            host.eq_ignore_ascii_case(entry.as_bytes())
         }
     });
     if allowed {
         Ok(())
     } else {
-        Err(format!("host {host} not in allowed_endpoints"))
+        Err(format!(
+            "host {} not in allowed_endpoints",
+            url.host_str().unwrap_or_default()
+        ))
     }
 }
 
@@ -428,6 +443,22 @@ pub(crate) mod tests {
             "suffix match must respect the label boundary"
         );
         assert!(!ok("https://fcm.googleapis.com.evil.example/"));
+    }
+
+    #[test]
+    fn allowlist_entries_match_case_insensitively() {
+        let allow = vec![
+            "FCM.GoogleAPIs.com".to_owned(),
+            "*.Push.Apple.COM".to_owned(),
+        ];
+        let ok = |u: &str| endpoint_allowed(&reqwest::Url::parse(u).unwrap(), &allow).is_ok();
+
+        assert!(ok("https://fcm.googleapis.com/fcm/send/abc"));
+        assert!(ok("https://web.push.apple.com/xyz"));
+        assert!(
+            !ok("https://xpush.apple.com/"),
+            "label boundary still holds"
+        );
     }
 
     #[test]

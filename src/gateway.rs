@@ -873,7 +873,8 @@ tLxJR74/6WyQh19rA/hKULwq
     /// Captured (headers of interest, raw body) pairs.
     type PushCaptured = Arc<std::sync::Mutex<Vec<(serde_json::Value, Vec<u8>)>>>;
 
-    /// Mock push service: /sub-ok accepts (201), /sub-gone answers 410.
+    /// Mock push service: /sub-ok accepts (201), /sub-gone answers 410,
+    /// /sub-redirect answers 307 pointing at /sub-ok.
     async fn spawn_mock_pushservice() -> (String, PushCaptured) {
         use axum::response::IntoResponse;
 
@@ -900,6 +901,11 @@ tLxJR74/6WyQh19rA/hKULwq
                 cap.lock().unwrap().push((meta, body.to_vec()));
                 match sub.as_str() {
                     "sub-gone" => StatusCode::GONE.into_response(),
+                    "sub-redirect" => (
+                        StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, "/push/sub-ok")],
+                    )
+                        .into_response(),
                     _ => StatusCode::CREATED.into_response(),
                 }
             }
@@ -1019,6 +1025,39 @@ tLxJR74/6WyQh19rA/hKULwq
         let (status, json) = notify_call(r, body).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(json["rejected"], serde_json::json!([pushkey]));
+    }
+
+    /// A redirect could re-target the request outside the allowlist, so it
+    /// is never followed: the push service is contacted exactly once.
+    #[tokio::test]
+    async fn webpush_redirect_is_not_followed() {
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+
+        let (root, captured) = spawn_mock_pushservice().await;
+        let r = webpush_router().await;
+
+        let ua_secret = p256::SecretKey::random(&mut rand_core::OsRng);
+        let ua_public = ua_secret.public_key().to_encoded_point(false);
+        let body = serde_json::json!({
+            "notification": {
+                "event_id": "$event4:example.test",
+                "room_id": "!room:example.test",
+                "devices": [webpush_device(
+                    &format!("{root}/push/sub-redirect"),
+                    ua_public.as_bytes(),
+                    b"0123456789abcdef",
+                )],
+            }
+        });
+        let (status, json) = notify_call(r, body).await;
+        // Skipped, not rejected -- a redirecting service is not a dead pushkey.
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["rejected"], serde_json::json!([]));
+        assert_eq!(
+            captured.lock().unwrap().len(),
+            1,
+            "the redirect target must never be contacted"
+        );
     }
 
     #[tokio::test]

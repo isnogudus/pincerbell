@@ -42,6 +42,38 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 - Optional `name` per `[[poll]]` table replaces the URL as that log label.
   A name used by more than one table is ignored with a startup warning
   naming it and the affected URLs -- it never prevents the start.
+- Startup validation of the queue settings: a zero `max_entries`,
+  `entry_ttl_secs` or `lease_secs` would put the queue into a degenerate state
+  -- drop everything, expire everything on arrival, or hand everything straight
+  back for another attempt -- while still looking like a healthy gateway. Those
+  are now refused at startup instead.
+
+### Fixed
+- An explicitly requested config file (`-c`/`--config` or `$PINCERBELL_CONF`)
+  that does not exist now fails startup instead of silently running with the
+  built-in defaults (no apps) -- which looked like a healthy gateway that
+  delivered nothing at all. The implicit default `./pincerbell.toml` may still
+  be absent.
+- Graceful shutdown also reacts to SIGTERM -- Docker's and systemd's stop
+  signal -- not just Ctrl-C. Previously a container ignored it until the
+  stop grace period ran out and it was killed, and under systemd the process
+  ended at once without finishing in-flight requests.
+- Web Push no longer follows redirects. Its endpoint URL is client-controlled,
+  so a 3xx from a (compromised or misconfigured) push service could have
+  re-targeted the request outside the `allowed_endpoints` allowlist -- an SSRF
+  the allowlist was meant to prevent. A redirect response is now handled like
+  any other non-success status.
+- APNs device tokens are percent-encoded into the request URL's path segment,
+  so a pushkey carrying URL metacharacters (`?`, `#`, `/`, ...) cannot alter
+  the request target.
+- Web Push `allowed_endpoints` entries match case-insensitively; an entry
+  written with capitals never matched before, because URL hosts are
+  lowercased.
+- A trailing slash in an `api_root` override no longer yields a doubled slash
+  in the request URL (FCM, APNs).
+- The poll side's per-request timeout no longer wraps around for a
+  pathological `poll_timeout_secs` near `u64::MAX`, which would have made
+  every long-poll fail against the queue side's 60 s cap.
 
 ## [0.2.0] - 2026-08-25
 

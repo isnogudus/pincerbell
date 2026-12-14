@@ -74,13 +74,16 @@ impl ApnsApp {
         let signing_key = jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes())
             .map_err(|e| format!("{}: {e}", settings.key_file.display()))?;
         let client = crate::provider::http_client(&settings.http, Some(Duration::from_secs(15)))?;
-        let api_root = settings.api_root.unwrap_or_else(|| {
-            if settings.sandbox {
-                "https://api.sandbox.push.apple.com".to_owned()
-            } else {
-                "https://api.push.apple.com".to_owned()
-            }
-        });
+        let api_root = settings
+            .api_root
+            .map(|r| r.trim_end_matches('/').to_owned())
+            .unwrap_or_else(|| {
+                if settings.sandbox {
+                    "https://api.sandbox.push.apple.com".to_owned()
+                } else {
+                    "https://api.push.apple.com".to_owned()
+                }
+            });
         Ok(ApnsApp {
             client,
             api_root,
@@ -122,12 +125,21 @@ impl ApnsApp {
         Ok(bearer)
     }
 
+    /// The request URL for one device. The pushkey rides from pusher data and
+    /// should never contain URL metacharacters, but it is percent-encoded as a
+    /// path segment so a stray `?`/`#`/`/` cannot alter the request target.
+    fn device_url(&self, pushkey: &str) -> String {
+        let token =
+            percent_encoding::utf8_percent_encode(pushkey, percent_encoding::NON_ALPHANUMERIC);
+        format!("{}/3/device/{token}", self.api_root)
+    }
+
     pub async fn deliver(&self, n: &Notification, device: &Device) -> Outcome {
         let bearer = match self.bearer_token() {
             Ok(b) => b,
             Err(e) => return Outcome::Transient(e),
         };
-        let url = format!("{}/3/device/{}", self.api_root, device.pushkey);
+        let url = self.device_url(&device.pushkey);
         let (push_type, priority) = match self.push_type {
             // VoIP pushes are always immediate -- a queued incoming call is
             // a missed call.
@@ -361,5 +373,20 @@ nyE8g0es+6V9NOP7j3xz0FzBN8+hRANCAAQWQmKTghF7aFUSjmgmcbRG0xCM9O5w
         let t2 = app.bearer_token().unwrap();
         assert_eq!(t1, t2);
         assert_eq!(t1.split('.').count(), 3, "JWT has three segments");
+    }
+
+    #[test]
+    fn device_url_encodes_the_pushkey_as_a_path_segment() {
+        let app = test_app();
+        // A normal (hex) token passes through unchanged.
+        assert_eq!(
+            app.device_url("0123abcDEF"),
+            "https://api.push.apple.com/3/device/0123abcDEF"
+        );
+        // Metacharacters are encoded, so they cannot alter the request target.
+        assert_eq!(
+            app.device_url("a b?c#d/e"),
+            "https://api.push.apple.com/3/device/a%20b%3Fc%23d%2Fe"
+        );
     }
 }

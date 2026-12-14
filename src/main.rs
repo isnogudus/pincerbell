@@ -22,7 +22,25 @@ use config::Config;
 use gateway::AppState;
 use tracing_subscriber::EnvFilter;
 
-fn config_path() -> Result<PathBuf, String> {
+/// Command-line usage, printed by `--help` and appended to argument errors.
+const USAGE: &str = "\
+usage: pincerbell [-c CONFIG] [-h|--help] [-V|--version]
+
+An independent Matrix push gateway.
+
+  -c, --config <path>   config file to load; a path given here (or via
+                        $PINCERBELL_CONF) must exist. The implicit default
+                        ./pincerbell.toml may be absent, which runs with
+                        built-in defaults.
+  -h, --help            print this help and exit
+  -V, --version         print the version and exit
+";
+
+/// Resolves the config path. The second element is whether it was given
+/// explicitly (`-c`/`--config` or `$PINCERBELL_CONF`): an explicit path must
+/// exist, while the implicit default `pincerbell.toml` may be absent (run
+/// with built-in defaults).
+fn config_path() -> Result<(PathBuf, bool), String> {
     let mut path: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -35,16 +53,22 @@ fn config_path() -> Result<PathBuf, String> {
                 println!("pincerbell {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                std::process::exit(0);
+            }
             other => {
-                return Err(format!(
-                    "unknown argument: {other}\nusage: pincerbell [-c CONFIG]"
-                ));
+                return Err(format!("unknown argument: {other}\n{USAGE}"));
             }
         }
     }
-    Ok(path
-        .or_else(|| std::env::var("PINCERBELL_CONF").ok().map(PathBuf::from))
-        .unwrap_or_else(|| "pincerbell.toml".into()))
+    if let Some(p) = path {
+        return Ok((p, true));
+    }
+    if let Ok(p) = std::env::var("PINCERBELL_CONF") {
+        return Ok((PathBuf::from(p), true));
+    }
+    Ok(("pincerbell.toml".into(), false))
 }
 
 #[tokio::main]
@@ -53,13 +77,20 @@ async fn main() -> ExitCode {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let path = match config_path() {
+    let (path, explicit) = match config_path() {
         Ok(p) => p,
         Err(e) => {
             eprintln!("{e}");
             return ExitCode::from(2);
         }
     };
+    // An explicitly requested config must exist. Silently running with the
+    // built-in defaults (no apps) after a typo in the path would look like
+    // a healthy gateway that delivers nothing at all.
+    if explicit && !path.exists() {
+        tracing::error!("config file not found: {}", path.display());
+        return ExitCode::FAILURE;
+    }
     let config = match Config::load(&path) {
         Ok(c) => c,
         Err(e) => {
@@ -67,6 +98,10 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if let Err(e) = config.validate() {
+        tracing::error!("config: {e}");
+        return ExitCode::FAILURE;
+    }
 
     tracing::info!(
         listen = %config.listen,
@@ -135,7 +170,28 @@ async fn main() -> ExitCode {
     };
 
     let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
+        let ctrl_c = tokio::signal::ctrl_c();
+        // Docker and systemd stop services with SIGTERM, not Ctrl-C; without
+        // this the process would be killed after the grace period instead of
+        // finishing in-flight work.
+        #[cfg(unix)]
+        let terminate = async {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(mut sigterm) => {
+                    sigterm.recv().await;
+                }
+                Err(e) => {
+                    tracing::error!("SIGTERM handler unavailable: {e}");
+                    std::future::pending::<()>().await;
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = terminate => {}
+        }
         tracing::info!("shutting down");
     };
     if let Err(e) = axum::serve(listener, app)
