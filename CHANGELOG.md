@@ -6,6 +6,8 @@ on [Keep a Changelog](https://keepachangelog.com/), and the project follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Added
 - Forward-proxy support for all outbound HTTP(S): a top-level `proxy` key
   routes delivery to the push services (FCM, APNs, Web Push), and each
@@ -142,5 +144,6 @@ port of any other gateway.
   `keys/` service directory for credential files (gitignored and excluded
   from the image).
 
+[0.3.0]: https://github.com/isnogudus/pincerbell/releases/tag/v0.3.0
 [0.2.0]: https://github.com/isnogudus/pincerbell/releases/tag/v0.2.0
 [0.1.0]: https://github.com/isnogudus/pincerbell/releases/tag/v0.1.0
